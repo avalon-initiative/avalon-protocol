@@ -192,17 +192,26 @@ const DEFAULT_BOOTSTRAP_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 /// is a generous ceiling, not an expected wait.
 const INITIAL_LISTEN_COLLECTION_WINDOW: Duration = Duration::from_secs(2);
 
-#[derive(NetworkBehaviour)]
-struct DhtBehaviour {
-    kad: kad::Behaviour<MemoryStore>,
-    identify: identify::Behaviour,
-    autonat: Toggle<autonat::Behaviour>,
-    relay_client: relay::client::Behaviour,
-    relay_server: Toggle<relay::Behaviour>,
-    dcutr: Toggle<dcutr::Behaviour>,
-    limits: connection_limits::Behaviour,
-    node_http: request_response::Behaviour<NodeHttpCodec>,
+/// Own module only so the allow can cover the derive's output: its match arms over the
+/// `Infallible`-event behaviours trip `unreachable_code`, and an item-level allow is not inherited.
+mod behaviour {
+    #![allow(unreachable_code)]
+
+    use super::*;
+
+    #[derive(NetworkBehaviour)]
+    pub(super) struct DhtBehaviour {
+        pub(super) kad: kad::Behaviour<MemoryStore>,
+        pub(super) identify: identify::Behaviour,
+        pub(super) autonat: Toggle<autonat::Behaviour>,
+        pub(super) relay_client: relay::client::Behaviour,
+        pub(super) relay_server: Toggle<relay::Behaviour>,
+        pub(super) dcutr: Toggle<dcutr::Behaviour>,
+        pub(super) limits: connection_limits::Behaviour,
+        pub(super) node_http: request_response::Behaviour<NodeHttpCodec>,
+    }
 }
+use behaviour::{DhtBehaviour, DhtBehaviourEvent};
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityLoadError {
