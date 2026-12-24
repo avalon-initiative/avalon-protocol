@@ -76,7 +76,7 @@ wiremock = "0.6"
 # (`public_suffix::PublicSuffixList`) isn't re-exported from passkey-client
 # itself — naming the full virtual-client type in an integration test (see
 # crates/server/tests/passkeys.rs) needs this as a direct dependency too.
-public-suffix = "0.1"
+public-suffix = "0.2"
 # rust-protobuf project, version-aligned: parses untrusted `.proto` source
 # text at runtime (no `protoc` binary dependency) and builds/reads dynamic
 # messages against the resulting descriptor.
