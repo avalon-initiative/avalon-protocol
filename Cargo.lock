@@ -433,7 +433,7 @@ dependencies = [
  "protobuf",
  "protobuf-json-mapping",
  "protobuf-parse",
- "public-suffix 0.1.3",
+ "public-suffix 0.2.0",
  "rand 0.10.5",
  "redis",
  "reqwest 0.12.28",
