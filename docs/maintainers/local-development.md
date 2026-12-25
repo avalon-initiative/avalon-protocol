@@ -247,9 +247,12 @@ output, and the C# `bin`/`obj` directories.
 
 `avalon-server` logs via `tracing` — every line in
 `_running/logs/avalon-server.log` (or stdout/stderr if you run the binary
-directly) goes through it, including each HTTP request's own
-method/path/status/latency span. Two env vars control it, both read at
-startup (no rebuild needed to change either):
+directly) goes through it. Each HTTP request logs one line with its
+request id, method, path (never the query), status and latency. An error
+answer also logs its cause under the same request id: a 5xx at `error`, a
+4xx at `debug`. `POST /nodes/log-level` changes the filter at runtime. Two
+env vars control logging, both read at startup (no rebuild needed to change
+either):
 
 - `RUST_LOG` — standard `tracing-subscriber` env-filter syntax, e.g.
   `RUST_LOG=debug` or `RUST_LOG=avalon_server=debug,tower_http=info` to
