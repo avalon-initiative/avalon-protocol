@@ -434,6 +434,30 @@ mod tests {
         );
     }
 
+    /// These answers never reach the router, so its request log cannot cover them.
+    #[tokio::test]
+    async fn a_server_error_answered_before_the_router_is_logged_without_the_query() {
+        let svc = InboundService::new(
+            RouterSlot::new(),
+            NodeHttpSettings::default(),
+            PeerTable::new(),
+        );
+        let peer = PeerId::random();
+        let mut request = req();
+        request.path_and_query = "/nodes/status?q=query-marker".into();
+        let logs = crate::test_logs::capture("info");
+        assert_eq!(svc.handle(peer, request).await.status, 503);
+        let errors = logs.at_level("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        let fields = &errors[0]["fields"];
+        assert_eq!(fields["peer"], peer.to_string());
+        assert_eq!(fields["method"], "GET");
+        assert_eq!(fields["path"], "/nodes/status");
+        assert_eq!(fields["status"], 503);
+        assert_eq!(fields["code"], "node_starting");
+        assert!(!errors[0].to_string().contains("query-marker"));
+    }
+
     #[tokio::test]
     async fn a_draining_node_refuses_every_stream_request() {
         let bound = PeerId::random();

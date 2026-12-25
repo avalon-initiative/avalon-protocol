@@ -13,6 +13,69 @@ pub(crate) mod test_env {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod test_logs {
+    //! Captures what a test logs, as the JSON lines `AVALON_LOG_FORMAT=json` prints.
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("log buffer lock").write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the current thread has logged since [`capture`], until this is dropped.
+    pub(crate) struct CapturedLogs {
+        buffer: Buffer,
+        _default: tracing::subscriber::DefaultGuard,
+    }
+
+    impl CapturedLogs {
+        pub(crate) fn lines(&self) -> Vec<serde_json::Value> {
+            let bytes = self.buffer.0.lock().expect("log buffer lock").clone();
+            bytes
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).expect("a JSON log line"))
+                .collect()
+        }
+
+        /// The lines at `level` (`"ERROR"`, `"DEBUG"`, ...).
+        pub(crate) fn at_level(&self, level: &str) -> Vec<serde_json::Value> {
+            let mut lines = self.lines();
+            lines.retain(|line| line["level"] == level);
+            lines
+        }
+    }
+
+    /// Captures this thread's logs under `filter`, a `RUST_LOG`-style string.
+    pub(crate) fn capture(filter: &str) -> CapturedLogs {
+        // With a single dispatcher alive, tracing caches a callsite another thread hits first as "never".
+        static SECOND_DISPATCH: OnceLock<tracing::Dispatch> = OnceLock::new();
+        SECOND_DISPATCH.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(move || writer.clone())
+            .finish();
+        CapturedLogs {
+            buffer,
+            _default: tracing::subscriber::set_default(subscriber),
+        }
+    }
+}
+
 pub mod achievements;
 pub mod admin;
 pub mod attestations;
@@ -1342,6 +1405,78 @@ mod node_auth_wiring {
             send("/mirror/notify", [6; 16]).await,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    /// Sends a GET through the real router and returns its status and what it logged.
+    async fn get_with_logs(
+        state: AppState,
+        uri: &str,
+        filter: &str,
+    ) -> (StatusCode, Vec<serde_json::Value>) {
+        let app = router(state, None);
+        let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        with_addr(&mut req);
+        let logs = test_logs::capture(filter);
+        let status = app.oneshot(req).await.unwrap().status();
+        (status, logs.lines())
+    }
+
+    fn response_lines(lines: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        lines
+            .iter()
+            .filter(|line| line["fields"]["message"] == "finished processing request")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_server_error_is_logged_with_its_cause_under_the_request_id() {
+        let dead_pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let (status, lines) = get_with_logs(
+            state_with_pool(dead_pool),
+            "/integrations/some-game",
+            "info,tower_http=info",
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let causes: Vec<_> = lines
+            .iter()
+            .filter(|line| line["level"] == "ERROR" && line["fields"]["error"].is_string())
+            .collect();
+        assert_eq!(causes.len(), 1, "{lines:#?}");
+        let error = causes[0]["fields"]["error"].as_str().unwrap();
+        assert!(error.contains("pool timed out"), "{error}");
+
+        let responses = response_lines(&lines);
+        assert_eq!(responses.len(), 1, "{lines:#?}");
+        assert_eq!(responses[0]["level"], "INFO");
+        assert_eq!(responses[0]["fields"]["status"], 500);
+        let latency = responses[0]["fields"]["latency"].as_str().unwrap();
+        assert!(latency.ends_with(" ms"), "{latency}");
+
+        let request_id = causes[0]["span"]["request_id"].as_str().unwrap();
+        assert!(uuid::Uuid::parse_str(request_id).is_ok(), "{request_id}");
+        for line in [causes[0], responses[0]] {
+            assert_eq!(line["span"]["request_id"], request_id);
+            assert_eq!(line["span"]["method"], "GET");
+            assert_eq!(line["span"]["path"], "/integrations/some-game");
+        }
+    }
+
+    /// The `/ws/*` routes carry the session token in the query, so no line may hold the query.
+    #[tokio::test]
+    async fn a_request_log_names_the_path_and_never_the_query() {
+        let (_, lines) =
+            get_with_logs(lazy_state(), "/ws/presence?token=query-marker", "trace").await;
+        let responses = response_lines(&lines);
+        assert_eq!(responses.len(), 1, "{lines:#?}");
+        assert_eq!(responses[0]["span"]["path"], "/ws/presence");
+        for line in &lines {
+            assert!(!line.to_string().contains("query-marker"), "{line}");
+        }
     }
 
     fn bound_entry(node: &libp2p::PeerId, base_url: String) -> nodes::PeerInfo {

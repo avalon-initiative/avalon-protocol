@@ -396,6 +396,20 @@ mod tests {
         assert!(matches!(err, IndexError::RemoteUnreachable(_)));
     }
 
+    /// The error text is logged, so it must not repeat userinfo from the configured URL. This
+    /// username is not UTF-8, which makes reqwest keep the userinfo in its own error text too.
+    #[tokio::test]
+    async fn an_unreachable_error_never_names_the_urls_userinfo() {
+        let remote = RemoteIndexer::new("http://%FF:userinfo-marker@127.0.0.1:1", None);
+        let err = remote
+            .apply(&sample_event())
+            .await
+            .expect_err("a connection failure must surface as an error, not a panic");
+        let message = err.to_string();
+        assert!(message.contains("http://127.0.0.1:1"), "{message}");
+        assert!(!message.contains("userinfo-marker"), "{message}");
+    }
+
     /// `rebuild` gets the same treatment as `apply` — a second real trait
     /// method proven against the mock, not just the default `apply`-looped
     /// behavior `avalon_indexer::Indexer::rebuild`'s default impl would

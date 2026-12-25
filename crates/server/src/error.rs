@@ -1284,4 +1284,42 @@ mod tests {
             .into();
         assert_eq!(via_sqlx.code(), "NEEDS_NEWER_VERSION");
     }
+
+    #[tokio::test]
+    async fn a_server_error_logs_its_cause_once_and_answers_without_it() {
+        let logs = crate::test_logs::capture("info");
+        let cause = std::io::Error::other("inner cause");
+        let response = AppError::Database(sqlx::Error::Io(cause)).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({ "error": "internal server error", "code": "DATABASE" })
+        );
+
+        let errors = logs.at_level("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        let fields = &errors[0]["fields"];
+        assert_eq!(fields["status"], 500);
+        assert_eq!(fields["code"], "DATABASE");
+        let error = fields["error"].as_str().unwrap();
+        assert!(error.starts_with("database error: "), "{error}");
+        assert!(error.ends_with(": inner cause"), "{error}");
+    }
+
+    #[test]
+    fn a_client_error_is_logged_at_debug_only() {
+        let logs = crate::test_logs::capture("debug");
+        let response = AppError::GuildNotFound.into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let lines = logs.at_level("DEBUG");
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(lines[0]["fields"]["status"], 404);
+        assert_eq!(lines[0]["fields"]["code"], "GUILD_NOT_FOUND");
+        assert_eq!(lines[0]["fields"]["error"], "guild not found");
+        assert!(logs.at_level("ERROR").is_empty());
+    }
 }

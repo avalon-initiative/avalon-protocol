@@ -237,4 +237,23 @@ mod tests {
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(r.headers().get("retry-after").unwrap(), "7");
     }
+
+    #[test]
+    fn a_server_error_is_logged_with_its_code() {
+        let logs = crate::test_logs::capture("info");
+        let error = TopologyError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "peer_table_full",
+            "peer table is full",
+        );
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let errors = logs.at_level("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert_eq!(errors[0]["fields"]["status"], 503);
+        assert_eq!(errors[0]["fields"]["code"], "peer_table_full");
+        assert_eq!(errors[0]["fields"]["error"], "peer table is full");
+    }
 }
