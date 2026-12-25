@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use avalon_server::dht::{self, DhtConfig, DhtHandle};
 use avalon_server::nodes::{PeerInfo, PeerTable};
+use avalon_server::outbound_policy::OutboundPolicy;
 use avalon_server::reachability::AutonatSettings;
 use avalon_server::relay::RelaySettings;
 use libp2p::identity;
@@ -27,6 +28,7 @@ async fn node(peers: PeerTable) -> (DhtHandle, String) {
         network_id: NETWORK.to_string(),
         listen_addr: addr.parse().unwrap(),
         external_addr: Some(addr.parse().unwrap()),
+        policy: OutboundPolicy::new(true),
         autonat: AutonatSettings {
             enabled: false,
             ..AutonatSettings::default()

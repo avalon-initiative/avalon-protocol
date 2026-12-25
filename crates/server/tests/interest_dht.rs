@@ -24,6 +24,7 @@ use std::time::Duration;
 use avalon_server::dht::{self, DhtConfig};
 use avalon_server::interest::{self, InterestRegistry, InterestScope};
 use avalon_server::nodes::{PeerInfo, PeerTable};
+use avalon_server::outbound_policy::OutboundPolicy;
 use uuid::Uuid;
 
 /// Short enough that the test doesn't take minutes, long enough that a
@@ -40,6 +41,7 @@ fn test_config_for_network(network_id: &str) -> DhtConfig {
         network_id: network_id.to_string(),
         listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
         external_addr: None,
+        policy: OutboundPolicy::new(true),
         autonat: Default::default(),
         relay: Default::default(),
         relay_resilience: Default::default(),

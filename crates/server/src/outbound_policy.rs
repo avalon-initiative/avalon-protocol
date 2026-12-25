@@ -1,4 +1,5 @@
-//! Outbound address policy for requests this node makes to a peer-supplied URL.
+//! Outbound address policy for requests this node makes to a peer-supplied URL, and for the
+//! libp2p addresses it stores and dials.
 //!
 //! Peer table entries arrive through gossip, so a base URL is attacker
 //! influenced. Before contacting one, the URL is parsed and every address its
@@ -20,6 +21,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use libp2p::multiaddr::Protocol;
+use libp2p::Multiaddr;
 use url::{Host, Url};
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -516,6 +519,16 @@ impl OutboundPolicy {
         Ok(())
     }
 
+    /// Whether [`Self::check_ip`] accepts every IP address in `addr`: TCP connects to the last
+    /// one, and a circuit address also names its relay's. An address without one passes.
+    pub fn allows_multiaddr(&self, addr: &Multiaddr) -> bool {
+        addr.iter().all(|p| match p {
+            Protocol::Ip4(ip) => self.check_ip(ip.into()).is_ok(),
+            Protocol::Ip6(ip) => self.check_ip(ip.into()).is_ok(),
+            _ => true,
+        })
+    }
+
     /// Refuses a URL whose host is an IP literal the policy forbids; a hostname passes, since
     /// the connect-time resolver of [`guarded_peer_client`] checks its addresses.
     pub fn check_url_literal(&self, url: &str) -> Result<(), PolicyError> {
@@ -656,6 +669,51 @@ mod tests {
             })
         });
         (Arc::new(Resolver::new(pools, lookup, limit, ttl)), calls)
+    }
+
+    #[test]
+    fn a_multiaddr_is_allowed_only_when_every_ip_in_it_is() {
+        let id = libp2p::PeerId::random();
+        // Address, then whether it is allowed without and with private peers.
+        for (addr, strict, private_allowed) in [
+            ("/ip4/8.8.8.8/tcp/4001".to_string(), true, true),
+            ("/ip6/2606:4700:4700::1111/tcp/4001".into(), true, true),
+            ("/ip4/127.0.0.1/tcp/4001".into(), false, true),
+            ("/ip4/172.18.0.1/tcp/4001".into(), false, true),
+            ("/ip6/::1/tcp/4001".into(), false, true),
+            (
+                "/ip4/8.8.8.8/tcp/1/ip4/127.0.0.1/tcp/4001".into(),
+                false,
+                true,
+            ),
+            (
+                format!("/ip4/8.8.8.8/tcp/4001/p2p/{id}/p2p-circuit/p2p/{id}"),
+                true,
+                true,
+            ),
+            (
+                format!("/ip4/172.18.0.1/tcp/4001/p2p/{id}/p2p-circuit/p2p/{id}"),
+                false,
+                true,
+            ),
+            (format!("/p2p/{id}"), true, true),
+            ("/ip4/0.0.0.0/tcp/4001".into(), false, false),
+            ("/ip4/169.254.169.254/tcp/80".into(), false, false),
+            (
+                "/ip4/8.8.8.8/tcp/1/ip6/fe80::1/tcp/4001".into(),
+                false,
+                false,
+            ),
+        ] {
+            let parsed: Multiaddr = addr.parse().unwrap();
+            for (allow_private, allowed) in [(false, strict), (true, private_allowed)] {
+                assert_eq!(
+                    OutboundPolicy::new(allow_private).allows_multiaddr(&parsed),
+                    allowed,
+                    "{addr}, allow_private: {allow_private}"
+                );
+            }
+        }
     }
 
     const LONG: Duration = Duration::from_secs(30);

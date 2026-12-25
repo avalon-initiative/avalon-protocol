@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use avalon_server::dht::{self, DhtConfig, DhtHandle};
 use avalon_server::nodes::{PeerInfo, PeerTable};
+use avalon_server::outbound_policy::OutboundPolicy;
 use avalon_server::reachability::{AutonatSettings, ReachabilitySnapshot};
 use avalon_server::relay::{RelayClientSettings, RelayServerSettings, RelaySettings};
 use libp2p::futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
@@ -50,6 +51,7 @@ pub fn config(listen: &str, external: Option<&str>, relay: RelaySettings) -> Dht
         network_id: NETWORK.to_string(),
         listen_addr: listen.parse().unwrap(),
         external_addr: external.map(|e| e.parse().unwrap()),
+        policy: OutboundPolicy::new(true),
         autonat: autonat(),
         relay,
         relay_resilience: Default::default(),
