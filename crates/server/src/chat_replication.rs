@@ -52,6 +52,7 @@ use uuid::Uuid;
 use crate::conversations;
 use crate::guild_messages;
 use crate::node_auth::{AuthenticatedNode, Budget};
+use crate::request_log::ErrorChain;
 use crate::state::AppState;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -298,7 +299,13 @@ pub async fn replicate_chat_handler(
     match store_event(&state.pool, &signer.to_string(), &event).await {
         Ok(StoreOutcome::Stored) => Ok(StatusCode::NO_CONTENT),
         Ok(StoreOutcome::NotOwned) => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(err) => {
+            tracing::error!(
+                error = %ErrorChain(&err),
+                "chat replication: failed to store a replicated event"
+            );
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
     }
 }
 

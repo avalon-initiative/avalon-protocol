@@ -222,12 +222,18 @@ impl InboundService {
         if !path_allowed(&request.path_and_query) {
             return NodeHttpResponse::error(403, "path_not_allowed");
         }
+        let path = request.path_and_query.split('?').next().unwrap_or("");
+        let path = path.to_string();
+        let logged_method = method.clone();
+        let server_error = |status: u16, code: &str| {
+            logged_server_error(&peer, &logged_method, &path, status, code)
+        };
         let standing = self.peers.standing(&peer);
         if self.slot.draining() {
-            return NodeHttpResponse::error(503, "shutting_down");
+            return server_error(503, "shutting_down");
         }
         let Some(router) = self.slot.get() else {
-            return NodeHttpResponse::error(503, "node_starting");
+            return server_error(503, "node_starting");
         };
         let Ok(req) = build_request(method, peer, standing, request) else {
             return NodeHttpResponse::error(400, "bad_request");
@@ -241,7 +247,7 @@ impl InboundService {
             let (parts, body) = response.into_parts();
             let Ok(bytes) = axum::body::to_bytes(body, self.settings.max_response_bytes).await
             else {
-                return NodeHttpResponse::error(502, "response_too_large");
+                return server_error(502, "response_too_large");
             };
             let headers: Vec<(String, String)> = parts
                 .headers
@@ -255,7 +261,7 @@ impl InboundService {
                 .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
                 .collect();
             if check_headers(&headers).is_err() {
-                return NodeHttpResponse::error(502, "response_headers_too_large");
+                return server_error(502, "response_headers_too_large");
             }
             NodeHttpResponse {
                 status: parts.status.as_u16(),
@@ -265,8 +271,20 @@ impl InboundService {
         };
         tokio::time::timeout(self.settings.timeout, dispatch)
             .await
-            .unwrap_or_else(|_| NodeHttpResponse::error(504, "timeout"))
+            .unwrap_or_else(|_| server_error(504, "timeout"))
     }
+}
+
+/// A 5xx this service answers itself, logged here because the router's own request log never sees it.
+fn logged_server_error(
+    peer: &PeerId,
+    method: &Method,
+    path: &str,
+    status: u16,
+    code: &str,
+) -> NodeHttpResponse {
+    tracing::error!(%peer, %method, path, status, code, "node-to-node request failed");
+    NodeHttpResponse::error(status, code)
 }
 
 fn build_request(
@@ -432,6 +450,30 @@ mod tests {
             svc.handle(peer, req("GET", "/nodes/status")).await.status,
             503
         );
+    }
+
+    /// These answers never reach the router, so its request log cannot cover them.
+    #[tokio::test]
+    async fn a_server_error_answered_before_the_router_is_logged_without_the_query() {
+        let svc = InboundService::new(
+            RouterSlot::new(),
+            NodeHttpSettings::default(),
+            PeerTable::new(),
+        );
+        let peer = PeerId::random();
+        let mut request = req();
+        request.path_and_query = "/nodes/status?q=query-marker".into();
+        let logs = crate::test_logs::capture("info");
+        assert_eq!(svc.handle(peer, request).await.status, 503);
+        let errors = logs.at_level("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        let fields = &errors[0]["fields"];
+        assert_eq!(fields["peer"], peer.to_string());
+        assert_eq!(fields["method"], "GET");
+        assert_eq!(fields["path"], "/nodes/status");
+        assert_eq!(fields["status"], 503);
+        assert_eq!(fields["code"], "node_starting");
+        assert!(!errors[0].to_string().contains("query-marker"));
     }
 
     #[tokio::test]

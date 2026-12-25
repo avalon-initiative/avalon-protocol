@@ -247,15 +247,20 @@ output, and the C# `bin`/`obj` directories.
 
 `avalon-server` logs via `tracing` — every line in
 `_running/logs/avalon-server.log` (or stdout/stderr if you run the binary
-directly) goes through it, including each HTTP request's own
-method/path/status/latency span. Two env vars control it, both read at
-startup (no rebuild needed to change either):
+directly) goes through it. Each HTTP request logs one line at `info` with
+its request id, method, path (never the query), status and latency, and
+every 5xx also leaves a line at `error`. An API error logs its cause under
+the same request id, a 5xx at `error` and a 4xx at `debug`; an answer with
+no such cause, like a rate limiter's 429, has only the request line.
+`POST /nodes/log-level` changes the filter at runtime. Two env vars control
+logging, both read at startup (no rebuild needed to change either):
 
 - `RUST_LOG` — standard `tracing-subscriber` env-filter syntax, e.g.
   `RUST_LOG=debug` or `RUST_LOG=avalon_server=debug,tower_http=info` to
   raise this crate's own verbosity without drowning in dependency noise.
-  Defaults to `info` for `avalon_server` and `info` for `tower_http`'s
-  request spans if unset.
+  Defaults to `info` if unset, `tower_http` included: it writes the
+  per-request line, inside a span (request id, method, path) that comes
+  from `avalon_server`.
 - `AVALON_LOG_FORMAT=json` — switches from the default human-readable
   (colored, dev-friendly) format to one JSON object per line, the shape a
   log aggregator (Grafana/Loki, Datadog, CloudWatch, etc.) expects. Leave

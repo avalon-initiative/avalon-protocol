@@ -32,6 +32,7 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 
 use crate::outbound_policy::OutboundPolicy;
+use crate::request_log::ErrorChain;
 use crate::state::AppState;
 use crate::topology_limits::{client_ip, EndpointLimits, TopologyError};
 use crate::topology_probe::policy_error;
@@ -213,7 +214,8 @@ async fn fetch_well_known_proof(
         .map_err(policy_error)?;
     let client = checked.client(FETCH_TIMEOUT);
     let url = format!("{}{WELL_KNOWN_PATH}", checked.base_url);
-    let response = client.get(&url).send().await.map_err(|_| {
+    let response = client.get(&url).send().await.map_err(|err| {
+        tracing::error!(error = %ErrorChain(&err), "name claim: domain proof request failed");
         TopologyError::new(
             StatusCode::BAD_GATEWAY,
             "domain_proof_unreachable",
@@ -221,13 +223,18 @@ async fn fetch_well_known_proof(
         )
     })?;
     if !response.status().is_success() {
+        tracing::error!(
+            upstream_status = response.status().as_u16(),
+            "name claim: domain proof endpoint did not respond successfully"
+        );
         return Err(TopologyError::new(
             StatusCode::BAD_GATEWAY,
             "domain_proof_unreachable",
             "well-known domain proof endpoint did not respond successfully",
         ));
     }
-    let bytes = response.bytes().await.map_err(|_| {
+    let bytes = response.bytes().await.map_err(|err| {
+        tracing::error!(error = %ErrorChain(&err), "name claim: domain proof body read failed");
         TopologyError::new(
             StatusCode::BAD_GATEWAY,
             "domain_proof_unreachable",

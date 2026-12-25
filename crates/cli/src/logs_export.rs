@@ -239,38 +239,46 @@ fn redact_shape(line: &str) -> String {
 }
 
 /// Best-effort parse of `tracing-subscriber`'s default human-readable
-/// format: `<timestamp>  <LEVEL> <target>: <message + fields>`. Matches
-/// against the shape `init_tracing` in `crates/server/src/main.rs` actually
-/// produces (`with_ansi` aside, already stripped by this point). Message
-/// text and any trailing `field=value` pairs are kept together verbatim
-/// under `message` rather than split apart — `tracing`'s field list is
-/// free-form enough (arbitrary `Display`/`Debug` values, quoted or not)
-/// that trying to separate them reliably risks corrupting content instead
-/// of just leaving it alone.
+/// format: `<timestamp>  <LEVEL> <spans>: <target>: <message + fields>`.
+/// Matches against the shape `init_tracing` in `crates/server/src/main.rs`
+/// actually produces (`with_ansi` aside, already stripped by this point).
+/// The spans a line was logged in are joined by `:`, as in
+/// `request{method=GET path=/x}`, and are absent outside any span; at least
+/// one must have fields, since a bare span name cannot be told from a
+/// target. Message text and any trailing `field=value` pairs are kept
+/// together verbatim under `message` rather than split apart — `tracing`'s
+/// field list is free-form enough (arbitrary `Display`/`Debug` values,
+/// quoted or not) that trying to separate them reliably risks corrupting
+/// content instead of just leaving it alone.
 static HUMAN_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?P<timestamp>\S+)\s+(?P<level>TRACE|DEBUG|INFO|WARN|ERROR)\s+(?P<target>[^:]+):\s(?P<message>.*)$")
+    Regex::new(r"^(?P<timestamp>\S+)\s+(?P<level>TRACE|DEBUG|INFO|WARN|ERROR)\s+(?:(?P<span>[^\s{}]+\{.*?\}(?::[^\s{}]+(?:\{.*?\})?)*):\s)?(?P<target>\S+?):\s(?P<message>.*)$")
         .expect("valid regex")
 });
 
 /// Normalizes one already-redacted line into `{timestamp, level, target,
-/// message}`. An already-JSON line is parsed and re-emitted as-is (its
-/// keys already match, or at least are already structured, since it came
-/// from `AVALON_LOG_FORMAT=json`). A human-readable line is parsed on a
-/// best-effort basis into the same shape. Anything that parses as neither
-/// is preserved verbatim under `raw` — never silently dropped, per this
-/// command's own invariant.
+/// message}`, plus `span` (its text verbatim) for a human-readable line
+/// logged inside a span. An already-JSON line is parsed and re-emitted
+/// as-is (its keys already match, or at least are already structured, since
+/// it came from `AVALON_LOG_FORMAT=json`). A human-readable line is parsed
+/// on a best-effort basis into the same shape. Anything that parses as
+/// neither is preserved verbatim under `raw` — never silently dropped, per
+/// this command's own invariant.
 fn normalize(line: &str) -> Value {
     if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(line) {
         return value;
     }
 
     if let Some(caps) = HUMAN_LINE_RE.captures(line) {
-        return json!({
+        let mut value = json!({
             "timestamp": &caps["timestamp"],
             "level": &caps["level"],
             "target": &caps["target"],
             "message": &caps["message"],
         });
+        if let Some(span) = caps.name("span") {
+            value["span"] = json!(span.as_str());
+        }
+        return value;
     }
 
     json!({ "raw": line })
@@ -369,6 +377,41 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("resolved node roles"));
+    }
+
+    #[test]
+    fn span_prefix_is_split_from_the_target() {
+        let request = "request{request_id=7d8f0f0e-3c56-4a53-9a5e-0d6f3c1b2a49 method=GET path=/registry/game:demo}";
+        for span in [
+            request.to_string(),
+            format!("{request}:lookup:query{{rows=1}}"),
+        ] {
+            let line = format!(
+                "2024-01-01T00:00:00.123456Z  INFO {span}: tower_http::trace::on_response: finished processing request latency=3 ms status=200"
+            );
+            assert_eq!(
+                normalize(&line),
+                json!({
+                    "timestamp": "2024-01-01T00:00:00.123456Z",
+                    "level": "INFO",
+                    "span": span,
+                    "target": "tower_http::trace::on_response",
+                    "message": "finished processing request latency=3 ms status=200",
+                })
+            );
+        }
+
+        assert_eq!(
+            normalize(
+                "2024-01-01T00:00:00.123456Z  INFO avalon_server::run: listening on [::1]:8080"
+            ),
+            json!({
+                "timestamp": "2024-01-01T00:00:00.123456Z",
+                "level": "INFO",
+                "target": "avalon_server::run",
+                "message": "listening on [::1]:8080",
+            })
+        );
     }
 
     #[test]

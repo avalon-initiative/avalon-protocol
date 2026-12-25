@@ -3,6 +3,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
+use crate::request_log::{log_error_response, ErrorChain};
+
 /// Body of a 409 `IDENTITY_CHAIN_POSITION_STALE`: the head a signer re-signs against
 /// (`head_seq` 0 and no `head_hash` for a chain with no events yet).
 #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -460,7 +462,7 @@ pub enum AppError {
     /// "should never happen" posture `ProofVerificationFailed` already
     /// establishes.
     #[error("failed to read or apply the live log filter")]
-    LogReloadFailed,
+    LogReloadFailed(#[source] tracing_subscriber::reload::Error),
     /// Issue #661: an operator-internal role this node depends on (e.g. a
     /// remote Indexer over `crate::internal_role`'s protocol) didn't
     /// answer — a connection failure, timeout, or non-success response.
@@ -487,9 +489,9 @@ pub enum AppError {
     #[error("this node is a replica and does not author events; send writes to a node that authors a shard")]
     ReplicaOnly,
     #[error("database error")]
-    Database(sqlx::Error),
+    Database(#[source] sqlx::Error),
     #[error("ledger error")]
-    Ledger(avalon_chain::SettlementError),
+    Ledger(#[source] avalon_chain::SettlementError),
     /// A submitted payload has no canonical encoding (a number outside the
     /// exact range, a duplicate key, or U+0000 in a string); the caller can fix and resubmit.
     #[error("payload cannot be canonically encoded: {0}")]
@@ -511,7 +513,7 @@ pub enum AppError {
     /// [`Self::RemoteRoleUnreachable`] (a distinct 503, not a generic
     /// 500) — see that variant's own doc comment.
     #[error("index error")]
-    Index(avalon_indexer::IndexError),
+    Index(#[source] avalon_indexer::IndexError),
 }
 
 impl From<avalon_chain::SettlementError> for AppError {
@@ -785,7 +787,7 @@ impl AppError {
             }
             AppError::PeerNetworkMismatch => "PEER_NETWORK_MISMATCH",
             AppError::InvalidLogFilter => "INVALID_LOG_FILTER",
-            AppError::LogReloadFailed => "LOG_RELOAD_FAILED",
+            AppError::LogReloadFailed(..) => "LOG_RELOAD_FAILED",
             AppError::RemoteRoleUnreachable { .. } => "REMOTE_ROLE_UNREACHABLE",
             AppError::ShardBelowMinimumReplication => "SHARD_BELOW_MINIMUM_REPLICATION",
             AppError::ReplicaOnly => "REPLICA_ONLY",
@@ -1075,7 +1077,7 @@ impl IntoResponse for AppError {
             AppError::UnsupportedEntryVersion(_) => StatusCode::BAD_REQUEST,
             AppError::NeedsNewerVersion { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::InvalidLogFilter => StatusCode::BAD_REQUEST,
-            AppError::LogReloadFailed => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::LogReloadFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             // 503, not 409/403: the request itself is fine and the
             // identity_id/display_name are both still available — this is
             // a temporary, shard-wide condition that resolves on its own
@@ -1092,9 +1094,9 @@ impl IntoResponse for AppError {
             // it depends on isn't," distinct from the 500s above.
             AppError::RemoteRoleUnreachable { .. } => StatusCode::SERVICE_UNAVAILABLE,
         };
-        // Never leak internal error detail (e.g. SQL error text) to the client —
-        // log it server-side once real observability exists; for now the
-        // generic message is the safe default.
+        log_error_response(status, self.code(), ErrorChain(&self));
+        // Never leak internal error detail (e.g. SQL error text) to the client:
+        // it is in the line logged above, and the body gets a generic message.
         let message = match &self {
             AppError::Database(_) | AppError::Ledger(_) | AppError::Index(_) => {
                 "internal server error".to_string()
@@ -1283,5 +1285,43 @@ mod tests {
             }))
             .into();
         assert_eq!(via_sqlx.code(), "NEEDS_NEWER_VERSION");
+    }
+
+    #[tokio::test]
+    async fn a_server_error_logs_its_cause_once_and_answers_without_it() {
+        let logs = crate::test_logs::capture("info");
+        let cause = std::io::Error::other("inner cause");
+        let response = AppError::Database(sqlx::Error::Io(cause)).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({ "error": "internal server error", "code": "DATABASE" })
+        );
+
+        let errors = logs.at_level("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        let fields = &errors[0]["fields"];
+        assert_eq!(fields["status"], 500);
+        assert_eq!(fields["code"], "DATABASE");
+        let error = fields["error"].as_str().unwrap();
+        assert!(error.starts_with("database error: "), "{error}");
+        assert!(error.ends_with(": inner cause"), "{error}");
+    }
+
+    #[test]
+    fn a_client_error_is_logged_at_debug_only() {
+        let logs = crate::test_logs::capture("debug");
+        let response = AppError::GuildNotFound.into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let lines = logs.at_level("DEBUG");
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(lines[0]["fields"]["status"], 404);
+        assert_eq!(lines[0]["fields"]["code"], "GUILD_NOT_FOUND");
+        assert_eq!(lines[0]["fields"]["error"], "guild not found");
+        assert!(logs.at_level("ERROR").is_empty());
     }
 }

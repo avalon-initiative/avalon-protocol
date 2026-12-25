@@ -13,6 +13,7 @@ use axum::Json;
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::request_log::log_error_response;
 use crate::trusted_proxies::TrustedProxies;
 
 /// Upper bound on distinct client addresses tracked at once.
@@ -63,6 +64,7 @@ impl TopologyError {
 
 impl IntoResponse for TopologyError {
     fn into_response(self) -> Response {
+        log_error_response(self.status, self.code, &self.message);
         let mut response = (
             self.status,
             Json(json!({ "error": self.message, "code": self.code })),
@@ -236,5 +238,24 @@ mod tests {
         let r = TopologyError::rate_limited(7).into_response();
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(r.headers().get("retry-after").unwrap(), "7");
+    }
+
+    #[test]
+    fn a_server_error_is_logged_with_its_code() {
+        let logs = crate::test_logs::capture("info");
+        let error = TopologyError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "peer_table_full",
+            "peer table is full",
+        );
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let errors = logs.at_level("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert_eq!(errors[0]["fields"]["status"], 503);
+        assert_eq!(errors[0]["fields"]["code"], "peer_table_full");
+        assert_eq!(errors[0]["fields"]["error"], "peer table is full");
     }
 }

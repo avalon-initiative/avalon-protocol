@@ -68,7 +68,7 @@ pub async fn get_log_level(
     let filter = state
         .log_reload_handle
         .with_current(|f| f.to_string())
-        .map_err(|_| AppError::LogReloadFailed)?;
+        .map_err(AppError::LogReloadFailed)?;
     Ok(Json(LogLevelResponse { filter }))
 }
 
@@ -99,7 +99,7 @@ pub async fn set_log_level(
     state
         .log_reload_handle
         .reload(new_filter)
-        .map_err(|_| AppError::LogReloadFailed)?;
+        .map_err(AppError::LogReloadFailed)?;
     tracing::info!(filter = %filter, "avalon-server: log level changed via admin endpoint");
     Ok(Json(LogLevelResponse { filter }))
 }
