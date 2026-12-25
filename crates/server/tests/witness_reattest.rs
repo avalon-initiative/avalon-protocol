@@ -2,6 +2,7 @@
 //! pass, never replaced by a conflicting one. Real Postgres. Gated `--ignored`.
 //! A witness key change at an unchanged head rotates the stored cosignature and the
 //! checkpoint's key id.
+//! A pass walks every checkpoint in the database, so run with `--test-threads=1`.
 
 use avalon_chain::mirror;
 use avalon_chain::PostgresSettlementProvider;
