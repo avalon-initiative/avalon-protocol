@@ -81,6 +81,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 use crate::node_http::loggable_url;
+use crate::request_log::ErrorChain;
 use crate::state::AppState;
 
 /// Shared bearer-token check every `/internal/*` handler in this module
@@ -253,7 +254,7 @@ impl Indexer for RemoteIndexer {
                 IndexError::RemoteUnreachable(format!(
                     "indexer apply request to {} failed: {}",
                     loggable_url(&self.base_url),
-                    e.without_url()
+                    ErrorChain(&e.without_url())
                 ))
             })?;
         if !response.status().is_success() {
@@ -278,7 +279,7 @@ impl Indexer for RemoteIndexer {
                 IndexError::RemoteUnreachable(format!(
                     "indexer rebuild request to {} failed: {}",
                     loggable_url(&self.base_url),
-                    e.without_url()
+                    ErrorChain(&e.without_url())
                 ))
             })?;
         if !response.status().is_success() {
@@ -397,6 +398,7 @@ mod tests {
             .await
             .expect_err("a connection failure must surface as an error, not a panic");
         assert!(matches!(err, IndexError::RemoteUnreachable(_)));
+        assert!(err.to_string().contains("refused"), "{err}");
     }
 
     /// The error text is logged, so it must not repeat userinfo from the configured URL. This
