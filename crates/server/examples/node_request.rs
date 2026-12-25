@@ -16,6 +16,7 @@ use avalon_server::node_http::{
     p2p_base_url, NodeClient, NodeHttpSettings, NodeSigner, StreamHandle,
 };
 use avalon_server::nodes::{PeerInfo, PeerTable};
+use avalon_server::outbound_policy::OutboundPolicy;
 use avalon_server::reachability::AutonatSettings;
 use avalon_server::relay::RelaySettings;
 use libp2p::{identity, PeerId};
@@ -50,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
             network_id: network.clone(),
             listen_addr: listen.parse()?,
             external_addr: None,
+            policy: OutboundPolicy::new(true),
             autonat: AutonatSettings::default(),
             relay: RelaySettings::default(),
             relay_resilience: Default::default(),

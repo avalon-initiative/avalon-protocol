@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use avalon_server::dht::{self, DhtConfig, DhtHandle};
 use avalon_server::nodes::{PeerInfo, PeerTable};
+use avalon_server::outbound_policy::OutboundPolicy;
 use avalon_server::reachability::{AutonatSettings, Reachability};
 use libp2p::futures::StreamExt;
 use libp2p::swarm::SwarmEvent;
@@ -28,6 +29,7 @@ fn config(listen: &str, autonat: AutonatSettings) -> DhtConfig {
         network_id: "avalon-test".to_string(),
         listen_addr: listen.parse().unwrap(),
         external_addr: None,
+        policy: OutboundPolicy::new(true),
         autonat,
         relay: Default::default(),
         relay_resilience: Default::default(),

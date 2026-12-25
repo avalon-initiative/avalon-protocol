@@ -36,6 +36,7 @@ fn config(listen: &str, external: Option<&str>, relay: RelaySettings) -> DhtConf
         network_id: NETWORK.to_string(),
         listen_addr: listen.parse().unwrap(),
         external_addr: external.map(|e| e.parse().unwrap()),
+        policy: OutboundPolicy::new(true),
         autonat: AutonatSettings {
             allow_private: true,
             boot_delay: Duration::from_millis(100),

@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use crate::neighbors::NeighborSnapshot;
 use crate::nodes::{PeerInfo, PeerTable};
-use crate::outbound_policy::{always_forbidden, is_private, OutboundPolicy};
+use crate::outbound_policy::OutboundPolicy;
 use crate::reachability::{Reachability, ReachabilityHandle, RelayReservation};
 
 const DEFAULT_SERVER_MAX_RESERVATIONS: u64 = 128;
@@ -656,14 +656,7 @@ impl RelayClient {
     }
 
     fn addr_allowed(&self, addr: &Multiaddr) -> bool {
-        addr.iter().all(|p| {
-            let ip = match p {
-                Protocol::Ip4(ip) => ip.into(),
-                Protocol::Ip6(ip) => ip.into(),
-                _ => return true,
-            };
-            !always_forbidden(ip) && (self.settings.allow_private || !is_private(ip))
-        })
+        OutboundPolicy::new(self.settings.allow_private).allows_multiaddr(addr)
     }
 
     fn add_candidate(&mut self, peer: PeerId, addrs: Vec<Multiaddr>, rank: (u8, usize)) {

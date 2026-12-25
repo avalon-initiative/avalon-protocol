@@ -36,6 +36,7 @@ fn config() -> DhtConfig {
             .parse()
             .unwrap(),
         external_addr: None,
+        policy: OutboundPolicy::new(true),
         autonat: AutonatSettings {
             allow_private: true,
             boot_delay: Duration::from_millis(100),

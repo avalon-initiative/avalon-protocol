@@ -268,6 +268,8 @@ pub struct DhtConfig {
     /// Operator-stated address peers should dial (a containerized node only sees its
     /// internal addresses). It is advertised as given and also probed by AutoNAT.
     pub external_addr: Option<Multiaddr>,
+    /// Which addresses of other peers this node stores and dials.
+    pub policy: OutboundPolicy,
     /// AutoNAT reachability detection and dial-back settings.
     pub autonat: AutonatSettings,
     /// Circuit relay client and server settings.
@@ -328,6 +330,7 @@ impl DhtConfig {
             network_id: network_id.to_string(),
             listen_addr,
             external_addr,
+            policy,
             autonat,
             relay,
             relay_resilience,
@@ -363,6 +366,7 @@ const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 fn build_swarm(
     identity: identity::Keypair,
     network_id: &str,
+    _policy: OutboundPolicy,
     autonat_settings: &AutonatSettings,
     relay_settings: &RelaySettings,
     node_http: &NodeHttpSettings,
@@ -447,6 +451,7 @@ pub async fn start_with_node_http(
     let mut swarm = build_swarm(
         config.identity,
         &config.network_id,
+        config.policy,
         &config.autonat,
         &config.relay,
         &node_http,
@@ -533,6 +538,7 @@ pub async fn start_with_node_http(
         commands_rx,
         bootstrap_scan_interval,
         expected_identify_version,
+        config.policy,
         reachability.clone(),
         relay,
         inbound,
@@ -1038,6 +1044,37 @@ fn endpoint_ip_allowed(addr: &Multiaddr) -> bool {
     })
 }
 
+/// Stores the addresses a connection or an `identify` exchange reveals for a peer. The
+/// connection's own address goes in at once, so a peer dialed directly can be looked up before
+/// `identify` completes its round trip.
+fn learn_addresses(
+    swarm: &mut Swarm<DhtBehaviour>,
+    _policy: OutboundPolicy,
+    expected_identify_version: &str,
+    event: &SwarmEvent<DhtBehaviourEvent>,
+) {
+    match event {
+        SwarmEvent::ConnectionEstablished {
+            peer_id, endpoint, ..
+        } => {
+            let addr = endpoint.get_remote_address();
+            if endpoint_ip_allowed(addr) {
+                swarm.behaviour_mut().kad.add_address(peer_id, addr.clone());
+            }
+        }
+        SwarmEvent::Behaviour(DhtBehaviourEvent::Identify(identify::Event::Received {
+            peer_id,
+            info,
+            ..
+        })) if info.protocol_version == expected_identify_version => {
+            for addr in &info.listen_addrs {
+                swarm.behaviour_mut().kad.add_address(peer_id, addr.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Publishes AutoNAT status changes and confirmed external addresses into `reachability`.
 fn track_reachability(
     swarm: &mut Swarm<DhtBehaviour>,
@@ -1315,6 +1352,7 @@ async fn run_worker(
     mut commands: mpsc::Receiver<DhtCommand>,
     bootstrap_scan_interval: Duration,
     expected_identify_version: String,
+    policy: OutboundPolicy,
     reachability: ReachabilityHandle,
     mut relay: RelayRuntime,
     mut inbound: NodeHttpInbound,
@@ -1453,6 +1491,7 @@ async fn run_worker(
                 track_reachability(&mut swarm, &reachability, &event);
                 track_hole_punch(&mut punched, &reachability, &event);
                 track_peer_paths(peers.paths(), &event);
+                learn_addresses(&mut swarm, policy, &expected_identify_version, &event);
                 close_answered_dialbacks(&mut swarm, &mut dialbacks, &event);
                 if handle_relay_event(&mut swarm, &peers, &mut relay, &reachability, &event) {
                     continue;
@@ -1495,15 +1534,6 @@ async fn run_worker(
                         let _ = swarm.disconnect_peer_id(peer_id);
                         continue;
                     }
-                    // Seed the routing table from the connection's own
-                    // address immediately —
-                    // otherwise a peer dialed directly (not yet known to
-                    // `kad`) can't be looked up until `identify` completes
-                    // its own round trip.
-                    swarm
-                        .behaviour_mut()
-                        .kad
-                        .add_address(&peer_id, endpoint.get_remote_address().clone());
                     known_peers.insert(peer_id);
                     on_peer_connected(&mut relayed_retry, &mut relayed_first_seen, &peer_id);
                 } else if let SwarmEvent::OutgoingConnectionError { peer_id, error, .. } = event {
@@ -1543,10 +1573,6 @@ async fn run_worker(
                             "avalon-dht: peer identified for a different network — disconnecting"
                         );
                         let _ = swarm.disconnect_peer_id(peer_id);
-                        continue;
-                    }
-                    for addr in info.listen_addrs {
-                        swarm.behaviour_mut().kad.add_address(&peer_id, addr);
                     }
                 } else if let SwarmEvent::Behaviour(DhtBehaviourEvent::Kad(
                     kad::Event::OutboundQueryProgressed { id, result, step, .. },
@@ -1733,13 +1759,342 @@ mod tests {
     }
 
     fn test_swarm() -> Swarm<DhtBehaviour> {
+        swarm_with(false, RelaySettings::default())
+    }
+
+    fn swarm_with(allow_private: bool, relay: RelaySettings) -> Swarm<DhtBehaviour> {
         build_swarm(
             identity::Keypair::generate_ed25519(),
             "net",
+            OutboundPolicy::new(allow_private),
             &AutonatSettings::default(),
-            &RelaySettings::default(),
+            &relay,
             &NodeHttpSettings::default(),
         )
+    }
+
+    async fn within<T>(work: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), work)
+            .await
+            .expect("timed out")
+    }
+
+    /// `swarm` serving Kademlia on loopback, and the address it listens on.
+    async fn listening(mut swarm: Swarm<DhtBehaviour>) -> (Swarm<DhtBehaviour>, Multiaddr) {
+        swarm.behaviour_mut().kad.set_mode(Some(Mode::Server));
+        swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
+                return (swarm, address);
+            }
+        }
+    }
+
+    /// Connects `dialer` to `listener` at `addr`.
+    async fn connect(
+        dialer: &mut Swarm<DhtBehaviour>,
+        listener: &mut Swarm<DhtBehaviour>,
+        addr: Multiaddr,
+    ) {
+        let (from, to) = (*dialer.local_peer_id(), *listener.local_peer_id());
+        dialer
+            .dial(DialOpts::peer_id(to).addresses(vec![addr]).build())
+            .unwrap();
+        while !(dialer.is_connected(&to) && listener.is_connected(&from)) {
+            tokio::select! {
+                _ = dialer.select_next_some() => {}
+                _ = listener.select_next_some() => {}
+            }
+        }
+    }
+
+    /// The addresses the routing table holds for `peer`.
+    fn stored_addrs(swarm: &mut Swarm<DhtBehaviour>, peer: &PeerId) -> HashSet<Multiaddr> {
+        let mut stored = HashSet::new();
+        for bucket in swarm.behaviour_mut().kad.kbuckets() {
+            for entry in bucket.iter().filter(|e| e.node.key.preimage() == peer) {
+                stored.extend(entry.node.value.iter().cloned());
+            }
+        }
+        stored
+    }
+
+    /// The addresses all behaviours together add to a dial of `peer`.
+    fn offered_addrs(swarm: &mut Swarm<DhtBehaviour>, peer: &PeerId) -> HashSet<Multiaddr> {
+        swarm
+            .behaviour_mut()
+            .handle_pending_outbound_connection(
+                ConnectionId::new_unchecked(0),
+                Some(*peer),
+                &[],
+                libp2p::core::Endpoint::Dialer,
+            )
+            .unwrap()
+            .into_iter()
+            .collect()
+    }
+
+    const PUBLIC_ADDR: &str = "/ip4/203.0.113.7/tcp/4001";
+    const PRIVATE_ADDRS: [&str; 2] = ["/ip4/127.0.0.1/tcp/4001", "/ip4/172.18.0.1/tcp/4001"];
+
+    /// A node that has identified a remote reporting [`PUBLIC_ADDR`] and [`PRIVATE_ADDRS`], the
+    /// remote's id, and the loopback address the remote connected from.
+    async fn node_with_identified_remote(
+        allow_private: bool,
+    ) -> (Swarm<DhtBehaviour>, PeerId, Multiaddr) {
+        let (mut node, node_addr) =
+            listening(swarm_with(allow_private, RelaySettings::default())).await;
+        // The remote dials: a node that refuses private addresses cannot dial loopback itself.
+        let mut remote = swarm_with(true, RelaySettings::default());
+        for addr in PRIVATE_ADDRS.iter().chain([&PUBLIC_ADDR]) {
+            remote.add_external_address(addr.parse().unwrap());
+        }
+        let remote_id = *remote.local_peer_id();
+        remote.dial(node_addr).unwrap();
+        let version = identify_protocol_version("net");
+        let mut connected_from = None;
+        loop {
+            tokio::select! {
+                event = node.select_next_some() => {
+                    learn_addresses(&mut node, OutboundPolicy::new(allow_private), &version, &event);
+                    match event {
+                        SwarmEvent::ConnectionEstablished { endpoint, .. } => {
+                            connected_from = Some(endpoint.get_remote_address().clone());
+                        }
+                        SwarmEvent::Behaviour(DhtBehaviourEvent::Identify(
+                            identify::Event::Received { .. },
+                        )) => return (node, remote_id, connected_from.unwrap()),
+                        _ => {}
+                    }
+                }
+                _ = remote.select_next_some() => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn private_addresses_of_a_remote_are_neither_stored_nor_offered_for_a_dial() {
+        let (mut node, remote, _) = within(node_with_identified_remote(false)).await;
+        let public = HashSet::from([PUBLIC_ADDR
+            .parse::<Multiaddr>()
+            .unwrap()
+            .with_p2p(remote)
+            .unwrap()]);
+        assert_eq!(stored_addrs(&mut node, &remote), public);
+        assert_eq!(offered_addrs(&mut node, &remote), public);
+
+        // As for a peer whose k-bucket is full: its address must still be dialable.
+        node.behaviour_mut().kad.remove_peer(&remote);
+        assert_eq!(offered_addrs(&mut node, &remote), public);
+    }
+
+    #[tokio::test]
+    async fn private_addresses_of_a_remote_are_kept_when_private_peers_are_allowed() {
+        let (mut node, remote, connected_from) = within(node_with_identified_remote(true)).await;
+        let all: HashSet<Multiaddr> = PRIVATE_ADDRS
+            .iter()
+            .chain([&PUBLIC_ADDR])
+            .map(|addr| addr.parse::<Multiaddr>().unwrap())
+            .chain([connected_from])
+            .map(|addr| addr.with_p2p(remote).unwrap())
+            .collect();
+        assert_eq!(stored_addrs(&mut node, &remote), all);
+        assert_eq!(offered_addrs(&mut node, &remote), all);
+    }
+
+    /// Whether dialing `addr` opens a connection to `listener`.
+    async fn dial_reaches(
+        swarm: &mut Swarm<DhtBehaviour>,
+        addr: Multiaddr,
+        listener: &tokio::net::TcpListener,
+    ) -> bool {
+        let opts = DialOpts::peer_id(sample_peer_id())
+            .addresses(vec![addr])
+            .build();
+        let dial = opts.connection_id();
+        swarm.dial(opts).unwrap();
+        loop {
+            tokio::select! {
+                _ = listener.accept() => return true,
+                event = swarm.select_next_some() => {
+                    if matches!(
+                        event,
+                        SwarmEvent::OutgoingConnectionError { connection_id, .. }
+                            if connection_id == dial
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+        // Connections are accepted in order, so one the dial opened comes before this one.
+        let probe = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_, accepted_from) = listener.accept().await.unwrap();
+        accepted_from != probe.local_addr().unwrap()
+    }
+
+    #[tokio::test]
+    async fn loopback_is_dialed_only_when_private_peers_are_allowed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let loopback = format!(
+            "/ip4/127.0.0.1/tcp/{}",
+            listener.local_addr().unwrap().port()
+        );
+        let relay = sample_peer_id();
+        for addr in [
+            loopback.clone(),
+            format!("/ip4/8.8.8.8/tcp/1{loopback}"),
+            format!("{loopback}/p2p/{relay}/p2p-circuit"),
+        ] {
+            for allow_private in [false, true] {
+                let mut swarm = swarm_with(allow_private, RelaySettings::default());
+                let reached =
+                    within(dial_reaches(&mut swarm, addr.parse().unwrap(), &listener)).await;
+                assert_eq!(reached, allow_private, "{addr}");
+            }
+        }
+    }
+
+    /// Kademlia stores the address of every connection this node opens, and a circuit over a relay
+    /// that is already connected opens without dialing the relay address it names.
+    #[tokio::test]
+    async fn a_circuit_naming_a_private_relay_address_is_not_stored() {
+        within(async {
+            let serving = RelaySettings {
+                server: Some(Default::default()),
+                ..RelaySettings::default()
+            };
+            let (mut relay, relay_addr) = listening(swarm_with(true, serving)).await;
+            relay.add_external_address(relay_addr.clone());
+            set_relay_server(&mut relay, true);
+            let circuit = relay_addr
+                .with(Protocol::P2p(*relay.local_peer_id()))
+                .with(Protocol::P2pCircuit);
+
+            let mut remote = swarm_with(true, RelaySettings::default());
+            remote.behaviour_mut().kad.set_mode(Some(Mode::Server));
+            let remote_id = *remote.local_peer_id();
+            remote.listen_on(circuit.clone()).unwrap();
+            loop {
+                tokio::select! {
+                    _ = relay.select_next_some() => {}
+                    event = remote.select_next_some() => {
+                        if matches!(
+                            event,
+                            SwarmEvent::Behaviour(DhtBehaviourEvent::RelayClient(
+                                relay::client::Event::ReservationReqAccepted { .. }
+                            ))
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let (mut node, node_addr) = listening(test_swarm()).await;
+            connect(&mut relay, &mut node, node_addr).await;
+            let opts = DialOpts::peer_id(remote_id)
+                .addresses(vec![circuit])
+                .build();
+            let dial = opts.connection_id();
+            node.dial(opts).unwrap();
+            while stored_addrs(&mut node, &remote_id).is_empty() {
+                tokio::select! {
+                    _ = relay.select_next_some() => {}
+                    _ = remote.select_next_some() => {}
+                    event = node.select_next_some() => {
+                        if matches!(
+                            event,
+                            SwarmEvent::OutgoingConnectionError { connection_id, .. }
+                                if connection_id == dial
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let stored = stored_addrs(&mut node, &remote_id);
+            assert!(stored.is_empty(), "{stored:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_loopback_address_from_a_query_reply_is_not_dialed() {
+        within(async {
+            let (mut target, target_addr) =
+                listening(swarm_with(true, RelaySettings::default())).await;
+            let mut replier = swarm_with(true, RelaySettings::default());
+            replier.behaviour_mut().kad.set_mode(Some(Mode::Server));
+            // The node queries only peers in its routing table, which needs an allowed address.
+            replier.add_external_address(PUBLIC_ADDR.parse().unwrap());
+            // Connected first, so the replier itself never dials the target later.
+            connect(&mut replier, &mut target, target_addr.clone()).await;
+            replier
+                .behaviour_mut()
+                .kad
+                .add_address(target.local_peer_id(), target_addr);
+
+            let node = start_with_node_http(
+                PeerTable::new(),
+                DhtConfig {
+                    identity: identity::Keypair::generate_ed25519(),
+                    network_id: "net".to_string(),
+                    listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                    external_addr: None,
+                    policy: OutboundPolicy::new(false),
+                    autonat: Default::default(),
+                    relay: Default::default(),
+                    relay_resilience: Default::default(),
+                    bootstrap_scan_interval: DEFAULT_BOOTSTRAP_SCAN_INTERVAL,
+                },
+                NodeHttpSettings::default(),
+            )
+            .await;
+            replier
+                .dial(
+                    DialOpts::peer_id(node.peer_id)
+                        .addresses(node.listen_addrs.clone())
+                        .build(),
+                )
+                .unwrap();
+
+            // A lookup ends once every peer it learned of has answered or failed to be dialed; one
+            // sent before the node has identified the replier asks nobody.
+            let (mut replied, mut target_dialed) = (false, false);
+            while !replied {
+                let (respond_to, mut answer) = oneshot::channel();
+                let lookup = DhtCommand::GetRecord {
+                    key: b"key".to_vec(),
+                    respond_to,
+                };
+                assert!(node.commands.send(lookup).await.is_ok());
+                loop {
+                    tokio::select! {
+                        _ = &mut answer => break,
+                        event = replier.select_next_some() => {
+                            if let SwarmEvent::Behaviour(DhtBehaviourEvent::Kad(
+                                kad::Event::InboundRequest {
+                                    request: kad::InboundRequest::GetRecord { num_closer_peers, .. },
+                                },
+                            )) = event
+                            {
+                                replied |= num_closer_peers > 0;
+                            }
+                        }
+                        event = target.select_next_some() => {
+                            target_dialed |= matches!(event, SwarmEvent::IncomingConnection { .. });
+                        }
+                    }
+                }
+            }
+            assert!(!target_dialed);
+        })
+        .await;
     }
 
     fn parked_request() -> (
