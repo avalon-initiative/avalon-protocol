@@ -368,9 +368,9 @@ pub struct DhtHandle {
 /// and relay reservations find a connected server between probe intervals.
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Refuses to dial an address the policy forbids. Kademlia query replies, hole punching and the
-/// behaviours' own caches all start dials without passing through this module, so only the
-/// transport sees every address.
+/// Refuses to dial an address the policy forbids. Kademlia queries and hole punching start dials,
+/// and the behaviours' caches add addresses to dials, without passing through this module, so only
+/// the transport sees every address.
 struct PolicyTransport<T> {
     inner: T,
     policy: OutboundPolicy,
@@ -1912,10 +1912,12 @@ mod tests {
     const PUBLIC_ADDR: &str = "/ip4/203.0.113.7/tcp/4001";
     const PRIVATE_ADDRS: [&str; 2] = ["/ip4/127.0.0.1/tcp/4001", "/ip4/172.18.0.1/tcp/4001"];
 
-    /// A node that has identified a remote reporting [`PUBLIC_ADDR`] and [`PRIVATE_ADDRS`], the
-    /// remote's id, and the loopback address the remote connected from.
+    /// A node expecting peers of `expected_network` that has identified a remote on "net" reporting
+    /// [`PUBLIC_ADDR`] and [`PRIVATE_ADDRS`], the remote's id, and the loopback address the remote
+    /// connected from.
     async fn node_with_identified_remote(
         allow_private: bool,
+        expected_network: &str,
     ) -> (Swarm<DhtBehaviour>, PeerId, Multiaddr) {
         let (mut node, node_addr) =
             listening(swarm_with(allow_private, RelaySettings::default())).await;
@@ -1926,7 +1928,7 @@ mod tests {
         }
         let remote_id = *remote.local_peer_id();
         remote.dial(node_addr).unwrap();
-        let version = identify_protocol_version("net");
+        let version = identify_protocol_version(expected_network);
         let mut connected_from = None;
         loop {
             tokio::select! {
@@ -1949,7 +1951,7 @@ mod tests {
 
     #[tokio::test]
     async fn private_addresses_of_a_remote_are_neither_stored_nor_offered_for_a_dial() {
-        let (mut node, remote, _) = within(node_with_identified_remote(false)).await;
+        let (mut node, remote, _) = within(node_with_identified_remote(false, "net")).await;
         let public = HashSet::from([PUBLIC_ADDR
             .parse::<Multiaddr>()
             .unwrap()
@@ -1965,7 +1967,8 @@ mod tests {
 
     #[tokio::test]
     async fn private_addresses_of_a_remote_are_kept_when_private_peers_are_allowed() {
-        let (mut node, remote, connected_from) = within(node_with_identified_remote(true)).await;
+        let (mut node, remote, connected_from) =
+            within(node_with_identified_remote(true, "net")).await;
         let all: HashSet<Multiaddr> = PRIVATE_ADDRS
             .iter()
             .chain([&PUBLIC_ADDR])
@@ -1975,6 +1978,17 @@ mod tests {
             .collect();
         assert_eq!(stored_addrs(&mut node, &remote), all);
         assert_eq!(offered_addrs(&mut node, &remote), all);
+    }
+
+    #[tokio::test]
+    async fn addresses_of_a_peer_on_another_network_are_not_stored() {
+        let (mut node, remote, _) = within(node_with_identified_remote(false, "other")).await;
+        let (stored, offered) = (
+            stored_addrs(&mut node, &remote),
+            offered_addrs(&mut node, &remote),
+        );
+        assert!(stored.is_empty(), "{stored:?}");
+        assert!(offered.is_empty(), "{offered:?}");
     }
 
     /// Whether dialing `addr` opens a connection to `listener`.
@@ -2664,5 +2678,6 @@ mod tests {
             config.identity.public().to_peer_id(),
             key.public().to_peer_id()
         );
+        assert_eq!(config.policy, OutboundPolicy::from_env());
     }
 }
