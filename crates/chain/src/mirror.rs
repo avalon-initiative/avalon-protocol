@@ -1615,12 +1615,15 @@ pub async fn all_witness_checkpoints(
 /// Advances this node's checkpoint for `network_id`/`shard_id` to
 /// `tree_size`/`root_hash` once a cosigning decision is made, before the
 /// cosignature itself is stored (see `cosign_and_record` in the server's
-/// `witness_cosign`, which relies on that order). Upserts, but only ever
-/// forward: the `WHERE` clause on the update arm refuses to move
-/// `tree_size` backward or sideways, so a stale or reordered write racing
-/// against a newer one can never regress this node's own record of what
-/// it last cosigned — the exact state the no-double-cosign and
-/// consistency-extension checks both depend on staying monotonic.
+/// `witness_cosign`, which relies on that order; its `reattest_once` stores
+/// the cosignature first when it carries an already-covered head over to a
+/// new witness key). Upserts, but only ever forward, or for the same size
+/// and root under a new witness key: the `WHERE` clause on the update arm
+/// refuses a smaller `tree_size` and a conflicting root at the same size,
+/// so a stale or reordered write racing against a newer one can never
+/// regress this node's own record of what it last cosigned — the exact
+/// state the no-double-cosign and consistency-extension checks both depend
+/// on staying monotonic.
 pub async fn record_witness_checkpoint(
     pool: &PgPool,
     network_id: &str,
@@ -1639,6 +1642,9 @@ pub async fn record_witness_checkpoint(
             witness_key_id = EXCLUDED.witness_key_id,
             cosigned_at = EXCLUDED.cosigned_at
         WHERE witness_checkpoints.tree_size < EXCLUDED.tree_size
+           OR (witness_checkpoints.tree_size = EXCLUDED.tree_size
+               AND witness_checkpoints.root_hash = EXCLUDED.root_hash
+               AND witness_checkpoints.witness_key_id <> EXCLUDED.witness_key_id)
         "#,
     )
     .bind(network_id)

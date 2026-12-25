@@ -186,10 +186,9 @@ shard's row (`DELETE FROM witness_checkpoints WHERE network_id = $1 AND shard_id
 `make db-reset` wipes the table. Do this only for a shard this node authors, or after
 confirming the shard's history was legitimately reset: the row stops a witness cosigning a
 different root at a size it already cosigned, so a node that only mirrors the shard must not
-delete it to silence a refusal. A witness key that was rotated is not re-attested for
-checkpoints recorded under the old key id (known gap). Nothing
-here needs registration or a named shard, and it does not change how clients pinned
-to the network verify heads.
+delete it to silence a refusal. After a witness key change, the next re-attest pass carries
+an unchanged head over to the new key. Nothing here needs registration or a named shard, and
+it does not change how clients pinned to the network verify heads.
 
 | Setting | Meaning |
 |---|---|
