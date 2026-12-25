@@ -46,10 +46,15 @@
 //! while this is still genuinely young, unproven-at-real-scale code.
 
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use libp2p::connection_limits;
+use libp2p::core::muxing::StreamMuxerBox;
+use libp2p::core::transport::{self, ListenerId, TransportError, TransportEvent};
+use libp2p::core::upgrade::Version;
 use libp2p::futures::StreamExt;
 use libp2p::kad::{self, store::MemoryStore, Mode, QueryId};
 use libp2p::multiaddr::Protocol;
@@ -59,7 +64,7 @@ use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
 use libp2p::{
     autonat, dcutr, identify, identity, noise, relay, tcp, yamux, Multiaddr, PeerId,
-    StreamProtocol, Swarm, SwarmBuilder,
+    StreamProtocol, Swarm, SwarmBuilder, Transport,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -363,32 +368,96 @@ pub struct DhtHandle {
 /// and relay reservations find a connected server between probe intervals.
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Refuses to dial an address the policy forbids. Kademlia query replies, hole punching and the
+/// behaviours' own caches all start dials without passing through this module, so only the
+/// transport sees every address.
+struct PolicyTransport<T> {
+    inner: T,
+    policy: OutboundPolicy,
+}
+
+impl<T: Transport + Unpin> Transport for PolicyTransport<T> {
+    type Output = T::Output;
+    type Error = T::Error;
+    type ListenerUpgrade = T::ListenerUpgrade;
+    type Dial = T::Dial;
+
+    fn listen_on(
+        &mut self,
+        id: ListenerId,
+        addr: Multiaddr,
+    ) -> Result<(), TransportError<Self::Error>> {
+        self.inner.listen_on(id, addr)
+    }
+
+    fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.inner.remove_listener(id)
+    }
+
+    fn dial(
+        &mut self,
+        addr: Multiaddr,
+        opts: transport::DialOpts,
+    ) -> Result<Self::Dial, TransportError<Self::Error>> {
+        if !self.policy.allows_multiaddr(&addr) {
+            tracing::debug!(%addr, "avalon-dht: not dialing an address the outbound policy refuses");
+            return Err(TransportError::MultiaddrNotSupported(addr));
+        }
+        self.inner.dial(addr, opts)
+    }
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+        Pin::new(&mut self.inner).poll(cx)
+    }
+}
+
 fn build_swarm(
     identity: identity::Keypair,
     network_id: &str,
-    _policy: OutboundPolicy,
+    policy: OutboundPolicy,
     autonat_settings: &AutonatSettings,
     relay_settings: &RelaySettings,
     node_http: &NodeHttpSettings,
 ) -> Swarm<DhtBehaviour> {
     let peer_id = PeerId::from(identity.public());
     let kad_config = kad::Config::new(kad_protocol_name(network_id));
+    let (relay_transport, relay_client) = relay::client::new(peer_id);
     SwarmBuilder::with_existing_identity(identity)
         .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )
-        .expect("TCP/noise/yamux transport construction is infallible for these fixed configs")
-        .with_relay_client(noise::Config::new, yamux::Config::default)
-        .expect("relay client transport construction is infallible for these fixed configs")
-        .with_behaviour(|key, relay_client| DhtBehaviour {
+        .with_other_transport(|key| {
+            let noise_config = noise::Config::new(key)
+                .expect("noise construction is infallible for an Ed25519 identity");
+            let relayed = relay_transport
+                .upgrade(Version::V1Lazy)
+                .authenticate(noise_config.clone())
+                .multiplex(yamux::Config::default())
+                .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+            let direct = tcp::tokio::Transport::new(tcp::Config::default())
+                .upgrade(Version::V1Lazy)
+                .authenticate(noise_config)
+                .multiplex(yamux::Config::default())
+                .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+            // Around both: a circuit over a relay that is already connected never reaches the TCP
+            // transport, yet Kademlia stores the relay address it names.
+            PolicyTransport {
+                inner: relayed
+                    .or_transport(direct)
+                    .map(|either, _| either.into_inner()),
+                policy,
+            }
+        })
+        .expect("transport construction is infallible for these fixed configs")
+        .with_behaviour(|key| DhtBehaviour {
             kad: kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kad_config),
-            identify: identify::Behaviour::new(identify::Config::new(
-                identify_protocol_version(network_id),
-                key.public(),
-            )),
+            // No cache: it would offer every reported address for a dial, unchecked. The worker
+            // hands the allowed ones out instead, see [`learn_addresses`].
+            identify: identify::Behaviour::new(
+                identify::Config::new(identify_protocol_version(network_id), key.public())
+                    .with_cache_size(0),
+            ),
             autonat: autonat_settings
                 .enabled
                 .then(|| autonat::Behaviour::new(peer_id, autonat_settings.libp2p_config()))
@@ -1044,12 +1113,12 @@ fn endpoint_ip_allowed(addr: &Multiaddr) -> bool {
     })
 }
 
-/// Stores the addresses a connection or an `identify` exchange reveals for a peer. The
-/// connection's own address goes in at once, so a peer dialed directly can be looked up before
-/// `identify` completes its round trip.
+/// Stores the addresses a connection or an `identify` exchange reveals for a peer, leaving out
+/// those `policy` refuses. The connection's own address goes in at once, so a peer dialed
+/// directly can be looked up before `identify` completes its round trip.
 fn learn_addresses(
     swarm: &mut Swarm<DhtBehaviour>,
-    _policy: OutboundPolicy,
+    policy: OutboundPolicy,
     expected_identify_version: &str,
     event: &SwarmEvent<DhtBehaviourEvent>,
 ) {
@@ -1058,7 +1127,7 @@ fn learn_addresses(
             peer_id, endpoint, ..
         } => {
             let addr = endpoint.get_remote_address();
-            if endpoint_ip_allowed(addr) {
+            if policy.allows_multiaddr(addr) {
                 swarm.behaviour_mut().kad.add_address(peer_id, addr.clone());
             }
         }
@@ -1068,7 +1137,11 @@ fn learn_addresses(
             ..
         })) if info.protocol_version == expected_identify_version => {
             for addr in &info.listen_addrs {
-                swarm.behaviour_mut().kad.add_address(peer_id, addr.clone());
+                if policy.allows_multiaddr(addr) {
+                    swarm.behaviour_mut().kad.add_address(peer_id, addr.clone());
+                    // Keeps the peer dialable when its k-bucket has no room for it.
+                    swarm.add_peer_address(*peer_id, addr.clone());
+                }
             }
         }
         _ => {}
