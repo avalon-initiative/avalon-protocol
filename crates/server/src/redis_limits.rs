@@ -298,6 +298,10 @@ pub async fn concurrency_middleware(
             }
             Ok(_) => {
                 if tokio::time::Instant::now() >= deadline {
+                    tracing::error!(
+                        max_concurrent_requests = limiter.max_concurrent_requests,
+                        "redis concurrency limit: no slot came free in time, refusing the request"
+                    );
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 tokio::time::sleep(CONCURRENCY_RETRY_INTERVAL).await;

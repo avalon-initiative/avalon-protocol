@@ -13,6 +13,7 @@ use axum::Json;
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::request_log::log_error_response;
 use crate::trusted_proxies::TrustedProxies;
 
 /// Upper bound on distinct client addresses tracked at once.
@@ -63,6 +64,7 @@ impl TopologyError {
 
 impl IntoResponse for TopologyError {
     fn into_response(self) -> Response {
+        log_error_response(self.status, self.code, &self.message);
         let mut response = (
             self.status,
             Json(json!({ "error": self.message, "code": self.code })),

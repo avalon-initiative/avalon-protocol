@@ -3,6 +3,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
+use crate::request_log::{log_error_response, ErrorChain};
+
 /// Body of a 409 `IDENTITY_CHAIN_POSITION_STALE`: the head a signer re-signs against
 /// (`head_seq` 0 and no `head_hash` for a chain with no events yet).
 #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -460,7 +462,7 @@ pub enum AppError {
     /// "should never happen" posture `ProofVerificationFailed` already
     /// establishes.
     #[error("failed to read or apply the live log filter")]
-    LogReloadFailed,
+    LogReloadFailed(#[source] tracing_subscriber::reload::Error),
     /// Issue #661: an operator-internal role this node depends on (e.g. a
     /// remote Indexer over `crate::internal_role`'s protocol) didn't
     /// answer — a connection failure, timeout, or non-success response.
@@ -487,9 +489,9 @@ pub enum AppError {
     #[error("this node is a replica and does not author events; send writes to a node that authors a shard")]
     ReplicaOnly,
     #[error("database error")]
-    Database(sqlx::Error),
+    Database(#[source] sqlx::Error),
     #[error("ledger error")]
-    Ledger(avalon_chain::SettlementError),
+    Ledger(#[source] avalon_chain::SettlementError),
     /// A submitted payload has no canonical encoding (a number outside the
     /// exact range, a duplicate key, or U+0000 in a string); the caller can fix and resubmit.
     #[error("payload cannot be canonically encoded: {0}")]
@@ -511,7 +513,7 @@ pub enum AppError {
     /// [`Self::RemoteRoleUnreachable`] (a distinct 503, not a generic
     /// 500) — see that variant's own doc comment.
     #[error("index error")]
-    Index(avalon_indexer::IndexError),
+    Index(#[source] avalon_indexer::IndexError),
 }
 
 impl From<avalon_chain::SettlementError> for AppError {
@@ -785,7 +787,7 @@ impl AppError {
             }
             AppError::PeerNetworkMismatch => "PEER_NETWORK_MISMATCH",
             AppError::InvalidLogFilter => "INVALID_LOG_FILTER",
-            AppError::LogReloadFailed => "LOG_RELOAD_FAILED",
+            AppError::LogReloadFailed(..) => "LOG_RELOAD_FAILED",
             AppError::RemoteRoleUnreachable { .. } => "REMOTE_ROLE_UNREACHABLE",
             AppError::ShardBelowMinimumReplication => "SHARD_BELOW_MINIMUM_REPLICATION",
             AppError::ReplicaOnly => "REPLICA_ONLY",
@@ -1075,7 +1077,7 @@ impl IntoResponse for AppError {
             AppError::UnsupportedEntryVersion(_) => StatusCode::BAD_REQUEST,
             AppError::NeedsNewerVersion { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::InvalidLogFilter => StatusCode::BAD_REQUEST,
-            AppError::LogReloadFailed => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::LogReloadFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             // 503, not 409/403: the request itself is fine and the
             // identity_id/display_name are both still available — this is
             // a temporary, shard-wide condition that resolves on its own
@@ -1092,9 +1094,9 @@ impl IntoResponse for AppError {
             // it depends on isn't," distinct from the 500s above.
             AppError::RemoteRoleUnreachable { .. } => StatusCode::SERVICE_UNAVAILABLE,
         };
-        // Never leak internal error detail (e.g. SQL error text) to the client —
-        // log it server-side once real observability exists; for now the
-        // generic message is the safe default.
+        log_error_response(status, self.code(), ErrorChain(&self));
+        // Never leak internal error detail (e.g. SQL error text) to the client:
+        // it is in the line logged above, and the body gets a generic message.
         let message = match &self {
             AppError::Database(_) | AppError::Ledger(_) | AppError::Index(_) => {
                 "internal server error".to_string()

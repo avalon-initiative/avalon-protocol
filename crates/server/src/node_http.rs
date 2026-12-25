@@ -762,7 +762,7 @@ impl NodeRequestBuilder {
 }
 
 /// `scheme://host[:port]/path` of `url`, without userinfo or query, for logs.
-fn loggable_url(url: &str) -> String {
+pub(crate) fn loggable_url(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(u) => format!("{}{}", u.origin().ascii_serialization(), u.path()),
         Err(_) => "<unparsable url>".to_string(),

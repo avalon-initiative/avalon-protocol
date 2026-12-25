@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dht::DhtCommandSender;
 use crate::interest::{self, InterestScope, RedisFastPath};
+use crate::request_log::ErrorChain;
 use crate::state::AppState;
 
 /// Bundles what [`notify_peers`] needs to resolve interested peers and
@@ -239,7 +240,13 @@ pub async fn notify(
             StatusCode::ACCEPTED
         }
         Ok(false) => StatusCode::ACCEPTED,
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+        Err(err) => {
+            tracing::error!(
+                error = %ErrorChain(&err),
+                "mirror-push: failed to read the observed tree size for a push notification"
+            );
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
 }
 

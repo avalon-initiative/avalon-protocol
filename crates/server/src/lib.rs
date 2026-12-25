@@ -158,6 +158,7 @@ pub mod relay;
 pub mod relay_resilience;
 pub mod replica;
 pub mod replication;
+pub(crate) mod request_log;
 pub mod resources;
 pub mod retention;
 pub mod rollback;
@@ -191,7 +192,7 @@ use tower_governor::governor::GovernorConfigBuilder;
 use tower_governor::GovernorLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
-use tower_http::trace::TraceLayer;
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 
 /// The Hub (and any other browser client) is a different origin than
 /// `avalon-server` by construction (Hub is a client, never
@@ -445,10 +446,10 @@ fn apply_common_layers(
     // Tracing and CORS wrap the limiters so a 429/503 they produce still
     // carries CORS headers — otherwise the browser reports a limited
     // request as an opaque network failure instead of a readable status.
-    topology_access::apply_cors(
-        limited.layer(TraceLayer::new_for_http()),
-        cors_layer_from_env(),
-    )
+    let trace = TraceLayer::new_for_http()
+        .make_span_with(request_log::request_span)
+        .on_response(DefaultOnResponse::new().level(tracing::Level::INFO));
+    topology_access::apply_cors(limited.layer(trace), cors_layer_from_env())
 }
 
 /// Issue #664: the reduced route table for a genuinely standalone

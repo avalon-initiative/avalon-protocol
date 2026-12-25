@@ -80,6 +80,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::node_http::loggable_url;
 use crate::state::AppState;
 
 /// Shared bearer-token check every `/internal/*` handler in this module
@@ -250,15 +251,16 @@ impl Indexer for RemoteIndexer {
             .await
             .map_err(|e| {
                 IndexError::RemoteUnreachable(format!(
-                    "indexer apply request to {} failed: {e}",
-                    self.base_url
+                    "indexer apply request to {} failed: {}",
+                    loggable_url(&self.base_url),
+                    e.without_url()
                 ))
             })?;
         if !response.status().is_success() {
             let status = response.status();
             return Err(IndexError::RemoteUnreachable(format!(
                 "indexer apply rejected by {}: {status}",
-                self.base_url
+                loggable_url(&self.base_url)
             )));
         }
         Ok(())
@@ -274,15 +276,16 @@ impl Indexer for RemoteIndexer {
             .await
             .map_err(|e| {
                 IndexError::RemoteUnreachable(format!(
-                    "indexer rebuild request to {} failed: {e}",
-                    self.base_url
+                    "indexer rebuild request to {} failed: {}",
+                    loggable_url(&self.base_url),
+                    e.without_url()
                 ))
             })?;
         if !response.status().is_success() {
             let status = response.status();
             return Err(IndexError::RemoteUnreachable(format!(
                 "indexer rebuild rejected by {}: {status}",
-                self.base_url
+                loggable_url(&self.base_url)
             )));
         }
         Ok(())
