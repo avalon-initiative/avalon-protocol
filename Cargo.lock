@@ -364,7 +364,7 @@ dependencies = [
 [[package]]
 name = "avalon-schema-derive"
 version = "0.1.6"
-source = "git+https://github.com/avalon-initiative/avalon-sdks?branch=main#a39d3b41cb3afd23c39bd7a78a508da813ba9d08"
+source = "git+https://github.com/avalon-initiative/avalon-sdks?branch=main#f74018e1afdd509b58c72dcb356a3a5e644bc7c9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -374,7 +374,7 @@ dependencies = [
 [[package]]
 name = "avalon-sdk"
 version = "0.1.6"
-source = "git+https://github.com/avalon-initiative/avalon-sdks?branch=main#a39d3b41cb3afd23c39bd7a78a508da813ba9d08"
+source = "git+https://github.com/avalon-initiative/avalon-sdks?branch=main#f74018e1afdd509b58c72dcb356a3a5e644bc7c9"
 dependencies = [
  "async-trait",
  "avalon-schema-derive",
@@ -5272,7 +5272,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
