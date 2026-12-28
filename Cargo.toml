@@ -59,7 +59,7 @@ strip-ansi-escapes = "0.2"
 # to a direct dependency rather than adding a new one.
 regex = "1"
 avalon-devenv = { path = "crates/devenv" }
-webauthn-rs = { version = "0.5", features = ["resident-key-support", "danger-allow-state-serialisation", "conditional-ui"] }
+webauthn-rs = { version = "0.6", features = ["resident-key-support", "danger-allow-state-serialisation", "conditional-ui"] }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "serde"] }
 url = { version = "2", features = ["serde"] }
 passkey-types = "0.6"
